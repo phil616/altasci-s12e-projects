@@ -1,0 +1,380 @@
+name: Issue Archive
+
+on:
+  issues:
+    types:
+      - opened
+      - edited
+      - closed
+      - reopened
+      - deleted
+      - transferred
+      - labeled
+      - unlabeled
+      - assigned
+      - unassigned
+      - milestoned
+      - demilestoned
+
+  issue_comment:
+    types:
+      - created
+      - edited
+      - deleted
+
+  # 支持手动执行全量同步
+  workflow_dispatch:
+
+  # 每小时补偿同步一次
+  schedule:
+    - cron: "17 * * * *"
+
+permissions:
+  contents: write
+  issues: read
+
+jobs:
+  archive:
+    # 排除 Pull Request 评论
+    if: ${{ !github.event.issue.pull_request }}
+
+    runs-on: ubuntu-latest
+
+    # 避免多个归档任务同时修改仓库
+    concurrency:
+      group: issue-archive
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Synchronize issue archive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+          ARCHIVE_DIR: project
+
+        shell: bash
+
+        run: |
+          set -euo pipefail
+
+          # 创建临时归档程序，不写入仓库
+          cat > "${RUNNER_TEMP}/issue-archive.py" <<'PYTHON'
+          import os
+          import re
+          import json
+          import subprocess
+          import unicodedata
+
+          from pathlib import Path
+          from collections import defaultdict
+
+          REPO = os.environ["REPO"]
+          ARCHIVE = Path(os.environ["ARCHIVE_DIR"])
+
+          # 防止归档目录指向其他位置
+          if ARCHIVE.is_symlink():
+              raise RuntimeError("Archive directory cannot be a symlink")
+
+          ARCHIVE.mkdir(parents=True, exist_ok=True)
+
+          MARKER = re.compile(
+              r"<!-- issue-archive: \d+ -->"
+          )
+
+          # ==================================================
+          # GitHub API 分页请求
+          # ==================================================
+
+          def fetch(endpoint):
+              output = subprocess.check_output(
+                  [
+                      "gh", "api",
+                      "--paginate",
+                      "--slurp",
+                      endpoint
+                  ],
+                  text=True
+              )
+
+              return [
+                  item
+                  for page in json.loads(output)
+                  for item in page
+              ]
+
+          # ==================================================
+          # 文件名处理
+          # ==================================================
+
+          def safe_filename(title, number):
+              name = unicodedata.normalize("NFC", title)
+
+              # 替换 Windows 和 Linux 不兼容的字符
+              name = re.sub(
+                  r'[<>:"/\\|?*\x00-\x1f\x7f]',
+                  "-",
+                  name
+              )
+
+              # 移除首尾空格和点
+              name = name.strip(" .")
+
+              # 处理空文件名
+              if not name:
+                  name = f"issue-{number}"
+
+              # 处理 Windows 保留设备名称
+              reserved = re.compile(
+                  r"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$",
+                  re.IGNORECASE
+              )
+
+              if reserved.fullmatch(name.split(".")[0].rstrip()):
+                  name = "_" + name
+
+              # 限制 UTF-8 文件名长度，为后缀保留空间
+              name = (
+                  name.encode("utf-8")[:180]
+                  .decode("utf-8", errors="ignore")
+                  .rstrip(" .")
+              )
+
+              return name or f"issue-{number}"
+
+          def filename_key(name):
+              # 避免 Windows 大小写不敏感导致的冲突
+              return unicodedata.normalize("NFC", name).casefold()
+
+          def username(obj):
+              return (obj.get("user") or {}).get(
+                  "login", "unknown"
+              )
+
+          # ==================================================
+          # 获取全部 Issue 和评论
+          # ==================================================
+
+          issues = fetch(
+              f"repos/{REPO}/issues"
+              "?state=all&per_page=100"
+          )
+
+          comments = fetch(
+              f"repos/{REPO}/issues/comments"
+              "?per_page=100"
+          )
+
+          # GitHub Issues API 同时包含 Pull Request
+          issues = [
+              issue for issue in issues
+              if "pull_request" not in issue
+          ]
+
+          issues.sort(key=lambda issue: issue["number"])
+
+          # 按 Issue 编号归类评论
+          grouped = defaultdict(list)
+
+          for comment in comments:
+              number = int(
+                  comment["issue_url"].rsplit("/", 1)[-1]
+              )
+
+              grouped[number].append(comment)
+
+          # ==================================================
+          # 识别已有归档文件
+          # ==================================================
+
+          managed_files = []
+          occupied = set()
+
+          for path in ARCHIVE.iterdir():
+              managed = False
+
+              if (
+                  path.is_file()
+                  and not path.is_symlink()
+                  and path.suffix == ".md"
+              ):
+                  with path.open(
+                      encoding="utf-8",
+                      errors="replace"
+                  ) as file:
+                      first_line = file.readline(128).strip()
+
+                  managed = bool(MARKER.fullmatch(first_line))
+
+              if managed:
+                  managed_files.append(path)
+              else:
+                  # 保留用户手动创建的文件和目录
+                  occupied.add(filename_key(path.name))
+
+          # 删除旧的自动生成文件
+          # 后续根据 GitHub 当前状态重新生成
+          for path in managed_files:
+              path.unlink()
+
+          # ==================================================
+          # 生成 Markdown
+          # ==================================================
+
+          for issue in issues:
+              number = issue["number"]
+              title = issue["title"]
+
+              stem = safe_filename(title, number)
+              filename = f"{stem}.md"
+
+              # 处理重名及字符转义后的文件名冲突
+              if filename_key(filename) in occupied:
+                  filename = f"{stem} (#{number}).md"
+
+              index = 2
+
+              while filename_key(filename) in occupied:
+                  filename = f"{stem} (#{number}-{index}).md"
+                  index += 1
+
+              occupied.add(filename_key(filename))
+
+              labels = ", ".join(
+                  label["name"]
+                  for label in issue.get("labels", [])
+              )
+
+              assignees = ", ".join(
+                  "@" + user["login"]
+                  for user in issue.get("assignees", [])
+              )
+
+              milestone = (
+                  issue.get("milestone") or {}
+              ).get("title", "None")
+
+              issue_comments = sorted(
+                  grouped[number],
+                  key=lambda comment: (
+                      comment["created_at"],
+                      comment["id"]
+                  )
+              )
+
+              lines = [
+                  f"<!-- issue-archive: {number} -->",
+                  "",
+                  f"# {title}",
+                  "",
+                  "## Metadata",
+                  "",
+                  f"- Issue: [#{number}]({issue['html_url']})",
+                  f"- State: {issue['state']}",
+                  f"- State Reason: {issue.get('state_reason') or 'None'}",
+                  f"- Author: @{username(issue)}",
+                  f"- Created: {issue['created_at']}",
+                  f"- Updated: {issue['updated_at']}",
+                  f"- Closed: {issue.get('closed_at') or 'None'}",
+                  f"- Labels: {labels or 'None'}",
+                  f"- Assignees: {assignees or 'None'}",
+                  f"- Milestone: {milestone}",
+                  f"- Comments: {len(issue_comments)}",
+                  "",
+                  "---",
+                  "",
+                  "## Description",
+                  "",
+                  issue.get("body") or "",
+                  "",
+                  "---",
+                  "",
+                  "## Comments",
+                  ""
+              ]
+
+              if not issue_comments:
+                  lines.append("No comments.")
+
+              for comment in issue_comments:
+                  lines.extend([
+                      f"### @{username(comment)}",
+                      "",
+                      f"- Comment ID: {comment['id']}",
+                      f"- Created: {comment['created_at']}",
+                      f"- Updated: {comment['updated_at']}",
+                      f"- URL: {comment['html_url']}",
+                      "",
+                      comment.get("body") or "",
+                      "",
+                      "---",
+                      ""
+                  ])
+
+              path = ARCHIVE / filename
+
+              path.write_text(
+                  "\n".join(lines).rstrip() + "\n",
+                  encoding="utf-8"
+              )
+
+              print(f"Archived #{number}: {path}")
+
+          print(f"Successfully archived {len(issues)} issues.")
+          PYTHON
+
+          # ==================================================
+          # Git 配置
+          # ==================================================
+
+          git config user.name "github-actions[bot]"
+
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # ==================================================
+          # 同步及推送，最多尝试三次
+          # ==================================================
+
+          for attempt in 1 2 3; do
+
+              echo "Synchronization attempt ${attempt}/3"
+
+              # 获取默认分支最新状态
+              git fetch --no-tags origin "refs/heads/${BRANCH}"
+              git reset --hard FETCH_HEAD
+
+              # 重新获取 Issue 并生成归档
+              python3 "${RUNNER_TEMP}/issue-archive.py"
+
+              git add -A
+
+              # 内容没有变化则直接退出
+              if git diff --cached --quiet; then
+                  echo "No archive changes."
+                  exit 0
+              fi
+
+              git commit -m "docs: synchronize issue archive"
+
+              # 尝试推送，失败时重新同步
+              if git push origin "HEAD:refs/heads/${BRANCH}"; then
+                  echo "Issue archive synchronized."
+                  exit 0
+              fi
+
+              echo "Git push failed."
+
+              if [ "${attempt}" -lt 3 ]; then
+                  sleep 5
+              fi
+
+          done
+
+          echo "ERROR: Failed to synchronize issue archive."
+          exit 1
